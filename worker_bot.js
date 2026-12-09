@@ -52,7 +52,7 @@ export default {
     const authHeader  = request.headers.get('Authorization') || '';
     const authParam   = url.searchParams.get('auth') || '';
     const isAuth = !!AUTH_SECRET && (authHeader === 'Bearer ' + AUTH_SECRET || authParam === AUTH_SECRET);
-    const publicPaths = ['/', '/status-public', '/market', '/verify-pin', '/change-pin'];
+    const publicPaths = ['/', '/status-public', '/market', '/prices', '/verify-pin', '/change-pin'];
     if (!isAuth && !publicPaths.includes(url.pathname)) {
       return new Response('Unauthorized', { status: 401, headers: corsHeaders() });
     }
@@ -283,12 +283,20 @@ export default {
       return new Response(redirectHTML('🚀 Skan uruchomiony! Wróć za 30 sekund...'), { headers: {'Content-Type':'text/html;charset=utf-8'} });
     }
 
+    // /prices – zywe tickery (Kraken batch -> Binance fallback), tylko odczyt, bez zapisu do KV
+    if (url.pathname === '/prices') {
+      const tickers = await fetchLiveTickers(PAIRS);
+      return jsonResp({ ts: Date.now(), prices: tickers });
+    }
+
     if (url.pathname === '/status') {
       const cfg   = await getConfig(env);
       const state = await getState(env);
       // Usuń klucze API z odpowiedzi – nigdy nie eksponuj secretów
       const safeCfg = { ...cfg, mexcApiKey: cfg.mexcApiKey ? '***' : '', mexcSecret: cfg.mexcSecret ? '***' : '', tgToken: cfg.tgToken ? '***' : '' };
-      return jsonResp({ config: safeCfg, state });
+      // Zywe ceny tylko w odpowiedzi (kopia stanu) – KV nietkniete
+      const liveState = await enrichStateLivePrices({ ...state });
+      return jsonResp({ config: safeCfg, state: liveState });
     }
 
     if (url.pathname === '/tg-updates') {
@@ -380,8 +388,10 @@ export default {
       if (!(await isValidSession(env, request))) {
         return new Response('Unauthorized', { status: 401, headers: corsHeaders() });
       }
-      const state = await getState(env);
+      const rawState = await getState(env);
       const cfg   = await getConfig(env);
+      // Zywe ceny tylko w odpowiedzi (kopia stanu) – KV nietkniete
+      const state = await enrichStateLivePrices({ ...rawState });
       const nextCycle = state.nextCycle || (state.lastCycle ? state.lastCycle + 10 * 60 * 1000 : null);
       return jsonResp({
         iter:        state.iter        || 0,
@@ -395,6 +405,8 @@ export default {
         liveBalanceErr: state.liveBalanceErr || null,
         lastFG:      state.lastFG      || { val:50, label:'Neutral' },
         lastSigs:    state.lastSigs    || [],
+        livePrices:  state.livePrices  || null,
+        livePricesTs: state.livePricesTs || null,
         trades:      (state.trades     || []).slice(0, 60),
         mode:        cfg.mode          || 'paper',
         log:         (state.log        || []).slice(0, 60)
@@ -1839,6 +1851,88 @@ async function getLastPrice(sym) {
   return +d.result[key].c[0];
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// ZYWE CENY (tylko do wyswietlania – silnik skanu/decyzji bez zmian)
+// ─────────────────────────────────────────────────────────────────────
+function binanceSym(sym) {
+  return String(sym || '').replace(/^XBT/, 'BTC');
+}
+
+async function fetchLiveTickers(syms) {
+  const list = (syms && syms.length) ? Array.from(new Set(syms)) : PAIRS.slice();
+  const out = {};
+  const now = Date.now();
+  try {
+    const r = await fetchWithTimeout(
+      'https://api.kraken.com/0/public/Ticker?pair=' + encodeURIComponent(list.join(',')),
+      7000,
+      { headers: { 'User-Agent': 'SwingAI/1.1' } }
+    );
+    if (r.ok) {
+      const d = await r.json();
+      if (!d.error || !d.error.length) {
+        const res = d.result || {};
+        for (const sym of list) {
+          let row = res[sym];
+          if (!row) {
+            const base = sym.replace('USDT', '');
+            const k = Object.keys(res).find(x => x === sym || x.indexOf(base) >= 0);
+            row = k ? res[k] : null;
+          }
+          if (row && row.c && row.c[0]) {
+            const px = +row.c[0];
+            if (px > 0) out[sym] = { px: px, src: 'kraken', ts: now };
+          }
+        }
+      }
+    }
+  } catch (e) {}
+  const missing = list.filter(s => !out[s]);
+  if (missing.length) {
+    await Promise.all(missing.map(async (sym) => {
+      try {
+        const r = await fetchWithTimeout(
+          'https://api.binance.com/api/v3/ticker/price?symbol=' + encodeURIComponent(binanceSym(sym)),
+          5000,
+          { headers: { 'User-Agent': 'SwingAI/1.1' } }
+        );
+        if (!r.ok) return;
+        const d = await r.json();
+        const px = +d.price;
+        if (px > 0) out[sym] = { px: px, src: 'binance', ts: now };
+      } catch (e2) {}
+    }));
+  }
+  return out;
+}
+
+// Zwraca stan z odswiezonymi cenami (sigs + pozycje). NIE zapisuje do KV.
+async function enrichStateLivePrices(state) {
+  try {
+    const syms = new Set(PAIRS);
+    (state.positions || []).forEach(p => { if (p && p.sym) syms.add(p.sym); });
+    (state.lastSigs || []).forEach(s => { if (s && s.sym) syms.add(s.sym); });
+    const tickers = await fetchLiveTickers(Array.from(syms));
+    if (state.lastSigs && state.lastSigs.length) {
+      state.lastSigs = state.lastSigs.map(s => {
+        const tt = tickers[s.sym];
+        return (tt && tt.px > 0) ? { ...s, price: tt.px, priceSrc: tt.src, priceTs: tt.ts } : s;
+      });
+    }
+    if (state.positions && state.positions.length) {
+      state.positions = state.positions.map(p => {
+        const tt = tickers[p.sym];
+        return (tt && tt.px > 0) ? { ...p, cp: tt.px, priceSrc: tt.src, priceTs: tt.ts } : p;
+      });
+    }
+    state.livePrices = tickers;
+    state.livePricesTs = Date.now();
+  } catch (e) {
+    state.livePricesError = String(e.message || e);
+  }
+  return state;
+}
+
 async function getOrderbook(sym) {
   try {
     const d = await fetchKrakenWithRetry(`https://api.kraken.com/0/public/Depth?pair=${sym}&count=10`, 2);
@@ -2863,7 +2957,7 @@ async function dashboardHTML(cfg, state, env) {
 
       // Uruchom polling zawsze – niezaleznie od BOT_STATE.active (dziala tez po restarcie w nowej przegladarce)
       setTimeout(function() { _applyWorkerState(BOT_STATE); }, 600);
-      setInterval(_workerPoll, 60000);
+      setInterval(_workerPoll, 20000);
       setTimeout(_workerPoll, 1500);
 
       // Natychmiastowe odswiezenie gdy uzytkownik wraca do zakladki
