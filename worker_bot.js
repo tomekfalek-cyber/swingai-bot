@@ -1,5 +1,5 @@
 // SwingAI Bot 24/7 — Cloudflare Worker — REVOLUT X VERSION
-// SWINGAI_LIVE_V2 — full engine; live prices only on /status+/state-public+/prices (cron/skan bez zmian)
+// SWINGAI_LIVE_V2 — full engine from cff59b5b + live prices; skan 10min unchanged
 // Multi-TF (Daily+4H+1H), NB+GBM+QL, PATTERNS, Kelly, ATR-TP/SL, CORR, OBI
 // Market data: Kraken public API (Gate.io/Binance/Bybit blokuja CF Workers) | Execution: Revolut X (Ed25519)
 
@@ -70,7 +70,6 @@ export default {
     if (url.pathname === '/state-public') {
       const cfg   = await getConfig(env);
       let state = await getState(env);
-      // Live prices tylko przy pollu UI — NIE częstszy skan (cron bez zmian)
       await enrichStateLivePrices(state);
       const pub = {
         active:       cfg.active || false,
@@ -181,7 +180,6 @@ export default {
       return jsonResp({ config: safeCfg, state, livePricesTs: state.livePricesTs || null });
     }
 
-    // Lekki endpoint cen — bez pełnego cyklu AI (oszczędza darmowy plan CF)
     if (url.pathname === '/prices') {
       const tickers = await fetchLiveTickers(PAIRS);
       return jsonResp({ ts: Date.now(), prices: tickers, pairs: PAIRS });
@@ -1465,7 +1463,6 @@ function binanceSym(sym) {
   return String(sym || '').replace(/^XBT/, 'BTC');
 }
 
-/** Batch ticker: Kraken → Binance. Tylko na żądanie UI/status — nie w cronie. */
 async function fetchLiveTickers(syms) {
   const list = (syms && syms.length) ? syms.slice() : PAIRS.slice();
   const out = {};
@@ -1515,7 +1512,6 @@ async function fetchLiveTickers(syms) {
   return out;
 }
 
-/** Odświeża ceny w lastSigs i positions — bez zapisu KV, bez cyklu AI */
 async function enrichStateLivePrices(state) {
   try {
     const syms = new Set(PAIRS);
