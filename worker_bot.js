@@ -644,6 +644,9 @@ async function runBotCycle(env) {
       }
     }
 
+    // Ceny na koniec skanu: aktualne ceny z MEXC dla sygnalow i pozycji (tylko wyswietlanie)
+    try { await enrichStateLivePrices(state); } catch(ePx) {}
+
     state.lastCycle = Date.now();
     state.nextCycle  = Date.now() + 10 * 60 * 1000;
     addLog(state, 'Skan #' + state.iter + ' OK | poz: ' + (state.positions||[]).length + '/' + cfg.maxPos + ' | F&G:' + fg.val, 'ok');
@@ -1862,9 +1865,24 @@ async function fetchLiveTickers(syms) {
   const list = (syms && syms.length) ? Array.from(new Set(syms)) : PAIRS.slice();
   const out = {};
   const now = Date.now();
-  try {
+  // 1) MEXC – gielda na ktorej bot handluje (to samo co widzisz w aplikacji MEXC)
+  await Promise.all(list.map(async (sym) => {
+    try {
+      const r = await fetchWithTimeout(
+        'https://api.mexc.com/api/v3/ticker/price?symbol=' + encodeURIComponent(mexcSymbol(sym)),
+        5000
+      );
+      if (!r.ok) return;
+      const d = await r.json();
+      const px = +d.price;
+      if (px > 0) out[sym] = { px: px, src: 'mexc', ts: now };
+    } catch (e0) {}
+  }));
+  // 2) Kraken batch dla brakujacych
+  const needKraken = list.filter(s => !out[s]);
+  if (needKraken.length) try {
     const r = await fetchWithTimeout(
-      'https://api.kraken.com/0/public/Ticker?pair=' + encodeURIComponent(list.join(',')),
+      'https://api.kraken.com/0/public/Ticker?pair=' + encodeURIComponent(needKraken.join(',')),
       7000,
       { headers: { 'User-Agent': 'SwingAI/1.1' } }
     );
@@ -1872,7 +1890,7 @@ async function fetchLiveTickers(syms) {
       const d = await r.json();
       if (!d.error || !d.error.length) {
         const res = d.result || {};
-        for (const sym of list) {
+        for (const sym of needKraken) {
           let row = res[sym];
           if (!row) {
             const base = sym.replace('USDT', '');
