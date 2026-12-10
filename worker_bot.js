@@ -295,7 +295,7 @@ export default {
       // Usuń klucze API z odpowiedzi – nigdy nie eksponuj secretów
       const safeCfg = { ...cfg, mexcApiKey: cfg.mexcApiKey ? '***' : '', mexcSecret: cfg.mexcSecret ? '***' : '', tgToken: cfg.tgToken ? '***' : '' };
       // Zywe ceny tylko w odpowiedzi (kopia stanu) – KV nietkniete
-      const liveState = await enrichStateLivePrices({ ...state });
+      const liveState = await enrichWithTimeout(state, 4000);
       return jsonResp({ config: safeCfg, state: liveState });
     }
 
@@ -391,7 +391,7 @@ export default {
       const rawState = await getState(env);
       const cfg   = await getConfig(env);
       // Zywe ceny tylko w odpowiedzi (kopia stanu) – KV nietkniete
-      const state = await enrichStateLivePrices({ ...rawState });
+      const state = await enrichWithTimeout(rawState, 4000);
       const nextCycle = state.nextCycle || (state.lastCycle ? state.lastCycle + 10 * 60 * 1000 : null);
       return jsonResp({
         iter:        state.iter        || 0,
@@ -401,7 +401,7 @@ export default {
         positions:   state.positions   || [],
         active:      cfg.active        || false,
         dailyPnl:    state.dailyPnl    || 0,
-        liveBalance: state.liveBalance || null,
+        liveBalance: (state.liveBalance != null ? state.liveBalance : null),
         liveBalanceErr: state.liveBalanceErr || null,
         lastFG:      state.lastFG      || { val:50, label:'Neutral' },
         lastSigs:    state.lastSigs    || [],
@@ -1924,6 +1924,18 @@ async function fetchLiveTickers(syms) {
   return out;
 }
 
+// Jak enrichStateLivePrices, ale z limitem czasu: gdy zrodla cen sa wolne, zwraca stan bez zmian
+// (saldo i reszta odpowiedzi zawsze dochodza do dashboardu).
+async function enrichWithTimeout(state, ms) {
+  const orig = { ...state };
+  try {
+    return await Promise.race([
+      enrichStateLivePrices({ ...state }),
+      new Promise(res => setTimeout(() => res(orig), ms || 4000))
+    ]);
+  } catch (e) { return orig; }
+}
+
 // Zwraca stan z odswiezonymi cenami (sigs + pozycje). NIE zapisuje do KV.
 async function enrichStateLivePrices(state) {
   try {
@@ -2453,7 +2465,7 @@ async function dashboardHTML(cfg, state, env) {
     stats:        state.stats || null,
     gbmAccuracyOOS: (state.gbm && state.gbm.accuracyOOS) || null,
     regime:       (state.lastSigs && state.lastSigs[0] && state.lastSigs[0].regime) || null,
-    liveBalance:  state.liveBalance || null,
+    liveBalance:  (state.liveBalance != null ? state.liveBalance : null),
     liveBalanceErr: state.liveBalanceErr || null,
     exchange:     'MEXC'
   });
