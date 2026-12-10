@@ -2137,6 +2137,22 @@ async function mexcReconcileBuy(msym, cfg) {
 async function mexcMarketSell(sym, qty, cfg) {
   const msym = mexcSymbol(sym);
   const meta = await mexcGetSymbolMeta(msym, mexcQtyPrecision(sym));
+  // Saldo assetu PRZED sprzedaza - pozwala poprawnie ocenic wynik takze przy sprzedazy
+  // CZESCIOWEJ (partial TP). Wczesniej po udanej sprzedazy polowy pozycji pozostala
+  // druga polowa byla traktowana jako "niewypelnione w pelni" (stillHeld >= qty*0.05),
+  // wiec bot uznawal, ze sprzedaz sie nie udala, mimo ze na gieldzie sie wykonala.
+  const heldBefore = await mexcAssetBalance(msym, cfg).catch(() => null);
+  // Prowizja w assecie bazowym moze zmniejszyc saldo tuz ponizej zapisanej ilosci -
+  // wtedy sprzedajemy faktycznie posiadana ilosc (zamiast dostac "insufficient balance").
+  let sellQty = qty;
+  if (heldBefore !== null && heldBefore < qty && heldBefore >= qty * 0.9) sellQty = heldBefore;
+  // Sprzedaz zaokraglamy W DOL (toFixed zaokraglal w gore i mogl przekroczyc saldo).
+  const qtyStr = mexcFloorQty(sellQty, meta.qtyPrec);
+  const soldOk = (stillHeld) => {
+    if (stillHeld === null) return null;
+    if (heldBefore !== null) return (heldBefore - stillHeld) >= (+qtyStr) * 0.95;
+    return stillHeld < qty * 0.05; // brak salda sprzed - stara regula (pelne zamkniecie)
+  };
   let d;
   try {
     // Patrz komentarz w mexcMarketBuy: MEXC dopuszcza MARKET na parach USDC tylko
@@ -2146,23 +2162,23 @@ async function mexcMarketSell(sym, qty, cfg) {
     const tickerPrice = +(await tr.json()).price;
     if (!tickerPrice) throw new Error('brak ceny tickera dla ' + msym);
     const limitPrice = +(tickerPrice * 0.99).toFixed(meta.pricePrec);
-    const s = await mexcSign('symbol=' + msym + '&side=SELL&type=LIMIT&timeInForce=IOC&quantity=' + mexcFmtQty(sym, qty, meta.qtyPrec) + '&price=' + limitPrice, cfg);
+    const s = await mexcSign('symbol=' + msym + '&side=SELL&type=LIMIT&timeInForce=IOC&quantity=' + qtyStr + '&price=' + limitPrice, cfg);
     const r = await fetchWithTimeout('https://api.mexc.com/api/v3/order?' + s.qs, 10000, { method:'POST', headers: { 'X-MEXC-APIKEY': s.apiKey, 'Content-Type': 'application/json' } });
     d = await r.json();
   } catch(e) {
     // Blad sieci/timeout PO wyslaniu zlecenia - sprzedaz MOGLA sie wykonac mimo
-    // braku odpowiedzi. Sprawdz rzeczywisty balans bazowego assetu - jesli jest
-    // prawie zerowy, sprzedaz faktycznie sie wykonala (inaczej kolejne cykle w
+    // braku odpowiedzi. Sprawdz rzeczywisty balans bazowego assetu - jesli spadl o
+    // sprzedawana ilosc, sprzedaz faktycznie sie wykonala (inaczej kolejne cykle w
     // kolko probowalyby sprzedac cos, czego juz nie ma - "insufficient balance").
-    const stillHeld = await mexcAssetBalance(msym, cfg).catch(() => null);
-    if (stillHeld !== null && stillHeld < qty * 0.05) return true;
+    const stillHeldE = await mexcAssetBalance(msym, cfg).catch(() => null);
+    if (soldOk(stillHeldE) === true) return true;
     throw new Error('MEXC sell (blad sieci, brak potwierdzenia): ' + e.message);
   }
   if (!d.orderId) throw new Error('MEXC sell: ' + (d.msg || JSON.stringify(d)));
   // IOC moze wypelnic sie tylko czesciowo (za maly bufor ceny / plynnosc) - sprawdz
-  // realny balans zamiast slepo wierzyc, ze zlecenie w pelni zamknelo pozycje.
+  // realny balans zamiast slepo wierzyc, ze zlecenie w pelni sie wykonalo.
   const stillHeld = await mexcAssetBalance(msym, cfg).catch(() => null);
-  if (stillHeld !== null && stillHeld >= qty * 0.05) {
+  if (soldOk(stillHeld) === false) {
     throw new Error('MEXC sell: LIMIT+IOC nie wypelnione w pelni (pozostalo ~' + stillHeld + ' ' + msym.replace('USDC','').replace('USDT','') + ')');
   }
   return true;
